@@ -138,12 +138,8 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Configure WTEX defaults
+      - name: Apply WTEX local setup wizard
         shell: bash
-        env:
-          WTEX_ID: ${{ vars.WTEX_ID }}
-          WTEX_RELAY: ${{ vars.WTEX_RELAY }}
-          WTEX_KEY: ${{ vars.WTEX_KEY }}
         run: python3 wtex.py
 
       - name: Restore bridge files
@@ -502,12 +498,8 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Configure WTEX defaults
+      - name: Apply WTEX local setup wizard
         shell: bash
-        env:
-          WTEX_ID: ${{ vars.WTEX_ID }}
-          WTEX_RELAY: ${{ vars.WTEX_RELAY }}
-          WTEX_KEY: ${{ vars.WTEX_KEY }}
         run: python3 wtex.py
 
       - name: Import the codesign cert
