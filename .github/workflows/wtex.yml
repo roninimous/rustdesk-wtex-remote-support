@@ -1,6 +1,24 @@
 name: WTEX Remote Support
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Desktop platforms (primary = Windows x64 + Apple Silicon)
+        type: choice
+        required: true
+        default: primary
+        options:
+          - primary
+          - windows-x64
+          - macos-arm64
+          - windows-arm64
+          - macos-intel
+          - all
+      fast:
+        description: Reuse development caches (uncheck for a clean distribution build)
+        type: boolean
+        default: true
+run-name: WTEX • ${{ inputs.target }} • ${{ inputs.fast && 'development' || 'clean' }}
 permissions:
   contents: read
 
@@ -59,32 +77,166 @@ env:
   PUBLISH_UPDATE_METADATA: "${{ false }}"
   SIGN_BASE_URL: "-2"
 
-# Builds that publish (upload-artifact: nightly and tags) neither restore nor save a cache: the
-# vcpkg binary, run-vcpkg, run-on-arch image and bridge caches are skipped there, and so is exporting
-# the cache token to the build steps. Other workflow runs can write those caches, so a published
-# binary must not be built from one. CI runs keep them. There is no rust-cache here: its ~2 GB
-# entries rarely hit within the repository's 10 GB cache limit and evicted everything else.
+# Only manual development runs on master reuse caches. Clean builds bypass them.
 jobs:
   generate-bridge:
-    uses: ./.github/workflows/bridge.yml
-    with:
-      use-cache: ${{ !true }}
+    env:
+      CARGO_EXPAND_VERSION: "1.0.95"
+      FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: >-
+          ${{ fromJSON(
+            (inputs.target == 'windows-x64' || inputs.target == 'macos-intel') && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","extra-build-args":"","flutter-version":"3.22.3","artifact-name":"bridge-artifact"}]' ||
+            (inputs.target == 'windows-arm64' || inputs.target == 'macos-arm64') && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","extra-build-args":"","flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]' ||
+            '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","extra-build-args":"","flutter-version":"3.22.3","artifact-name":"bridge-artifact"},{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","extra-build-args":"","flutter-version":"3.44.9","artifact-name":"bridge-artifact-flutter-3.44"}]'
+          ) }}
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      # Bridge generation runs before WTEX branding. Reuse only when the
+      # upstream tree (including gitlinks) and the workflow are identical.
+      - name: Fingerprint bridge sources
+        id: source
+        if: ${{ inputs.fast && github.ref == 'refs/heads/master' }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          digest=$(git ls-tree HEAD | grep -v $'\twtex.py$' | sha256sum | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Restore generated bridge
+        id: generated
+        if: ${{ inputs.fast && github.ref == 'refs/heads/master' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          key: wtex-bridge-v1-${{ matrix.job.flutter-version }}-${{ steps.source.outputs.digest }}
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Install prerequisites
+        if: ${{ steps.generated.outputs.cache-hit != 'true' }}
+        run: |
+          sudo apt-get install ca-certificates -y
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            clang \
+            cmake \
+            curl \
+            gcc \
+            git \
+            g++ \
+            libclang-dev \
+            libgtk-3-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            pkg-config \
+            wget
+
+      - name: Install Rust toolchain
+        if: ${{ steps.generated.outputs.cache-hit != 'true' }}
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - name: Reuse pinned bridge tools
+        id: tools
+        if: ${{ steps.generated.outputs.cache-hit != 'true' && inputs.fast && github.ref == 'refs/heads/master' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/bin/flutter_rust_bridge_codegen
+            ~/.cargo/bin/cargo-expand
+          key: wtex-tools-v1-${{ matrix.job.flutter-version }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.CARGO_EXPAND_VERSION }}-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}
+
+      - name: Reuse Flutter packages and Cargo downloads
+        if: ${{ steps.generated.outputs.cache-hit != 'true' && inputs.fast && github.ref == 'refs/heads/master' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.pub-cache
+            ~/AppData/Local/Pub/Cache
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: wtex-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.job.target }}-${{ matrix.job.flutter-version || matrix.job.arch }}-${{ hashFiles('Cargo.lock', 'flutter/pubspec.lock', '.github/patches/*.diff') }}
+
+      - name: Install flutter
+        if: ${{ steps.generated.outputs.cache-hit != 'true' }}
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ matrix.job.flutter-version }}
+
+
+      - name: Install flutter rust bridge deps
+        if: ${{ steps.generated.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          if [[ "${{ steps.tools.outputs.cache-hit }}" != "true" ]]; then
+            cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+            cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          fi
+          if [[ "${{ matrix.job.flutter-version }}" == "3.22.3" ]]; then
+            # Default Flutter 3.22.3: extended_text 14 needs a newer Dart, so downgrade for resolution.
+            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+            # The entries Flutter 3.22.3 with that downgrade resolves differently (mostly packages its
+            # SDK pins), as a diff against flutter/pubspec.lock so every other package keeps following
+            # it. To regenerate, with Flutter 3.22.3 on PATH: run the sed above and `flutter pub get`
+            # in flutter/, then save `git diff flutter/pubspec.lock` to it.
+            git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          else
+            # Flutter 3.44 bridge (Windows/macOS arm64, Linux riscv64): match those builds' source/pubspec state so
+            # the generated *.freezed.dart compiles against the same Flutter/freezed they resolve.
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          fi
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+
+      - name: Run flutter rust bridge
+        if: ${{ steps.generated.outputs.cache-hit != 'true' }}
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.job.artifact-name }}
+          if-no-files-found: error
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
 
 
   build-RustDeskTempTopMostWindow:
+    if: ${{ inputs.target == 'primary' || inputs.target == 'all' || startsWith(inputs.target, 'windows-') }}
     uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
     strategy:
       fail-fast: false
       matrix:
-        job:
-          - {
-              target: windows-2022,
-              platform: x64,
-            }
-          - {
-              target: windows-11-arm,
-              platform: ARM64,
-            }
+        job: >-
+          ${{ fromJSON(
+            inputs.target == 'all' && '[{"target":"windows-2022","platform":"x64"},{"target":"windows-11-arm","platform":"ARM64"}]' ||
+            inputs.target == 'windows-arm64' && '[{"target":"windows-11-arm","platform":"ARM64"}]' ||
+            '[{"target":"windows-2022","platform":"x64"}]'
+          ) }}
     with:
       upload-artifact: ${{ true }}
       target: ${{ matrix.job.target }}
@@ -94,6 +246,7 @@ jobs:
 
 
   build-for-windows-flutter:
+    if: ${{ inputs.target == 'primary' || inputs.target == 'all' || startsWith(inputs.target, 'windows-') }}
     name: ${{ matrix.job.target }}
     needs: [build-RustDeskTempTopMostWindow, generate-bridge]
     runs-on: ${{ matrix.job.os }}
@@ -102,36 +255,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job:
-          # - { target: i686-pc-windows-msvc        , os: windows-2022                  }
-          # - { target: x86_64-pc-windows-gnu       , os: windows-2022                  }
-          - {
-              target: x86_64-pc-windows-msvc,
-              os: windows-2022,
-              arch: x86_64,
-              flutter-arch: x64,
-              vcpkg-triplet: x64-windows-static,
-              build-args: "--vram",
-            }
-          - {
-              target: aarch64-pc-windows-msvc,
-              os: windows-11-arm,
-              arch: aarch64,
-              flutter-arch: arm64,
-              vcpkg-triplet: arm64-windows-static,
-              # vram is x86/x64-only (NVENC needs CUDA, Intel MediaSDK needs __rdtsc);
-              # no NV/Intel/AMD hardware exists on Windows-on-ARM, so vram stays disabled here.
-              build-args: "",
-            }
+        job: >-
+          ${{ fromJSON(
+            inputs.target == 'all' && '[{"target":"x86_64-pc-windows-msvc","os":"windows-2022","arch":"x86_64","flutter-arch":"x64","vcpkg-triplet":"x64-windows-static","build-args":"--vram"},{"target":"aarch64-pc-windows-msvc","os":"windows-11-arm","arch":"aarch64","flutter-arch":"arm64","vcpkg-triplet":"arm64-windows-static","build-args":""}]' ||
+            inputs.target == 'windows-arm64' && '[{"target":"aarch64-pc-windows-msvc","os":"windows-11-arm","arch":"aarch64","flutter-arch":"arm64","vcpkg-triplet":"arm64-windows-static","build-args":""}]' ||
+            '[{"target":"x86_64-pc-windows-msvc","os":"windows-2022","arch":"x86_64","flutter-arch":"x64","vcpkg-triplet":"x64-windows-static","build-args":"--vram"}]'
+          ) }}
     steps:
-      - name: Export GitHub Actions cache environment variables
-        if: ${{ !true }}
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -163,6 +293,17 @@ jobs:
             choco install unzip --yes --no-progress
             echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
           fi
+
+      - name: Reuse Flutter packages and Cargo downloads
+        if: ${{ inputs.fast && github.ref == 'refs/heads/master' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.pub-cache
+            ~/AppData/Local/Pub/Cache
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: wtex-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.job.target }}-${{ matrix.job.flutter-version || matrix.job.arch }}-${{ hashFiles('Cargo.lock', 'flutter/pubspec.lock', '.github/patches/*.diff') }}
 
       - name: Install flutter
         id: flutter
@@ -264,10 +405,10 @@ jobs:
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
-        if: ${{ !true }}
+        if: ${{ inputs.fast && github.ref == 'refs/heads/master' }}
         uses: ./.github/actions/vcpkg-cache-restore
         with:
-          name: ${{ matrix.job.target }}
+          name: wtex-v1-${{ matrix.job.target }}
 
       - name: Install vcpkg dependencies
         env:
@@ -291,10 +432,10 @@ jobs:
         shell: bash
 
       - name: Save vcpkg binary cache
-        if: ${{ !true && github.ref == 'refs/heads/master' }}
+        if: ${{ inputs.fast && github.ref == 'refs/heads/master' }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
-          name: ${{ matrix.job.target }}
+          name: wtex-v1-${{ matrix.job.target }}
 
       - name: Set SODIUM_LIB_DIR (arm64)
         # libsodium-sys ships no arm64 Windows prebuilt lib; point it at the vcpkg-built one
@@ -459,39 +600,20 @@ jobs:
           if-no-files-found: error
 
   build-for-macOS:
+    if: ${{ inputs.target == 'primary' || inputs.target == 'all' || startsWith(inputs.target, 'macos-') }}
     name: ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]
     strategy:
       fail-fast: false
       matrix:
-        job:
-          - {
-              target: x86_64-apple-darwin,
-              os: macos-26-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
-              extra-build-args: "",
-              extra-cargo-features: "",
-              arch: x86_64,
-              vcpkg-triplet: x64-osx,
-            }
-          - {
-              target: aarch64-apple-darwin,
-              os: macos-26,
-              # extra-build-args: "--disable-flutter-texture-render", # disable this for mac, because we see a lot of users reporting flickering both on arm and x64, and we can not confirm if texture rendering has better performance if htere is no vram, https://github.com/rustdesk/rustdesk/issues/6296
-              extra-build-args: "--screencapturekit",
-              extra-cargo-features: ",screencapturekit",
-              arch: aarch64,
-              vcpkg-triplet: arm64-osx,
-            }
+        job: >-
+          ${{ fromJSON(
+            inputs.target == 'all' && '[{"target":"x86_64-apple-darwin","os":"macos-26-intel","extra-build-args":"","extra-cargo-features":"","arch":"x86_64","vcpkg-triplet":"x64-osx"},{"target":"aarch64-apple-darwin","os":"macos-26","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]' ||
+            inputs.target == 'macos-intel' && '[{"target":"x86_64-apple-darwin","os":"macos-26-intel","extra-build-args":"","extra-cargo-features":"","arch":"x86_64","vcpkg-triplet":"x64-osx"}]' ||
+            '[{"target":"aarch64-apple-darwin","os":"macos-26","extra-build-args":"--screencapturekit","extra-cargo-features":",screencapturekit","arch":"aarch64","vcpkg-triplet":"arm64-osx"}]'
+          ) }}
     steps:
-      - name: Export GitHub Actions cache environment variables
-        if: ${{ !true }}
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -560,6 +682,17 @@ jobs:
           unzip nasm-2.16.03-macosx.zip
           sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
           nasm --version
+
+      - name: Reuse Flutter packages and Cargo downloads
+        if: ${{ inputs.fast && github.ref == 'refs/heads/master' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.pub-cache
+            ~/AppData/Local/Pub/Cache
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: wtex-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.job.target }}-${{ matrix.job.flutter-version || matrix.job.arch }}-${{ hashFiles('Cargo.lock', 'flutter/pubspec.lock', '.github/patches/*.diff') }}
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -631,10 +764,10 @@ jobs:
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
-        if: ${{ !true }}
+        if: ${{ inputs.fast && github.ref == 'refs/heads/master' }}
         uses: ./.github/actions/vcpkg-cache-restore
         with:
-          name: ${{ matrix.job.target }}
+          name: wtex-v1-${{ matrix.job.target }}
 
       - name: Install vcpkg dependencies
         env:
@@ -655,10 +788,10 @@ jobs:
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
 
       - name: Save vcpkg binary cache
-        if: ${{ !true && github.ref == 'refs/heads/master' }}
+        if: ${{ inputs.fast && github.ref == 'refs/heads/master' }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
-          name: ${{ matrix.job.target }}
+          name: wtex-v1-${{ matrix.job.target }}
 
       - name: Show version information (Rust, cargo, Clang)
         shell: bash
@@ -714,6 +847,7 @@ jobs:
         with:
           name: WTEX-macOS-${{ matrix.job.arch }}
           path: WTEXRemoteSupport-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg # can not upload the directory directly or tar.gz, which destroy the link structure, causing the codesign failed
+
 
 
 
